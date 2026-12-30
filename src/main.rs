@@ -927,7 +927,7 @@ mod linux_app {
             Command::SetEnv { patches } => {
                 let profile = BoardProfile::detect_live(None)?;
                 if profile != BoardProfile::Tewa1108v {
-                    return Err("--set-env is only supported on TEWA-1108V".to_string());
+                    return Err("--set-env is only supported on TEWA-1108V".into());
                 }
                 let report = install::set_env(&patches)?;
                 println!("{}", report.message);
