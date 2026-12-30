@@ -382,6 +382,33 @@ pub fn plan_uninstall(loader: &[u8]) -> Result<LoaderPatchPlan, String> {
     build_patch_plan(loader, &env0, &env1, patched)
 }
 
+/// Patches the loader uEnv with caller-supplied identity entries and builds
+/// the replacement PEB 5 / PEB 2 plan. Only entry values are changed; all other
+/// entries (boot chain, siblings, etc.) are preserved byte-for-byte in siblings.
+pub fn plan_set_env(
+    loader: &[u8],
+    patches: &[(&[u8], &[u8])],
+) -> Result<LoaderPatchPlan, String> {
+    if patches.is_empty() {
+        return Err("No uEnv changes supplied".to_string());
+    }
+    let (check, env0, env1) = inspect_loader(loader)?;
+    if !check.copies_match {
+        return Err(
+            "loader uEnv copies differ; refusing identity write until both copies are consistent"
+                .to_string(),
+        );
+    }
+    let mut patched = env0.clone();
+    for (key, value) in patches {
+        patched.set(key, value)?;
+    }
+    if patched.entries == env0.entries {
+        return Err("uEnv values are already identical; nothing to write".to_string());
+    }
+    build_patch_plan(loader, &env0, &env1, patched)
+}
+
 /// Validates a 2 MiB backup image before allowing rollback onto `loader`.
 pub fn validate_backup_loader(loader: &[u8]) -> Result<(Vec<u8>, Vec<u8>, LoaderCheck), String> {
     let (check, _, _) = inspect_loader(loader)?;

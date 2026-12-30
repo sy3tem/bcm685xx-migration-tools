@@ -81,6 +81,9 @@ mod linux_app {
         Uninstall {
             board: Option<BoardProfile>,
         },
+        SetEnv {
+            patches: Vec<(String, String)>,
+        },
         SetBootflag {
             action: BootflagAction,
         },
@@ -781,6 +784,7 @@ mod linux_app {
 
     fn parse_args() -> Result<Command, String> {
         let mut listen = "0.0.0.0:3333".to_string();
+        let mut listen_explicit = false;
         let mut board: Option<BoardProfile> = None;
         let mut check = false;
         let mut dry_run = false;
@@ -790,6 +794,7 @@ mod linux_app {
         let mut force_otp_unverified = false;
         let mut no_reboot = false;
         let mut set_bootflag: Option<BootflagAction> = None;
+        let mut set_env: Vec<(String, String)> = Vec::new();
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -798,6 +803,7 @@ mod linux_app {
                     listen = args
                         .next()
                         .ok_or_else(|| "--listen requires <addr:port>".to_string())?;
+                    listen_explicit = true;
                 }
                 "--board" => {
                     let b = args
@@ -812,6 +818,15 @@ mod linux_app {
                         .next()
                         .ok_or_else(|| "--install requires <u-boot.bin>".to_string())?;
                     install_path = Some(PathBuf::from(p));
+                }
+                "--set-env" => {
+                    let assignment = args
+                        .next()
+                        .ok_or_else(|| "--set-env requires KEY=VALUE (identity key; repeatable)".to_string())?;
+                    let Some((key, value)) = assignment.split_once('=') else {
+                        return Err(format!("--set-env expects KEY=VALUE, got {assignment:?}"));
+                    };
+                    set_env.push((key.to_string(), value.to_string()));
                 }
                 "--stage1" => {
                     let p = args
@@ -843,6 +858,7 @@ mod linux_app {
                          --stage1 <stage1.bin>  (Sony G3000T) unsecure mtd0 Stage-1 (splices live NVRAM)\n  \
                          --force-otp-unverified (Sony G3000T) proceed when /dev/otp cannot be auto-verified\n  \
                          --set-bootflag <mode>  (Sony G3000T) safely set mtd12 bootflag (slot1|slot2|try1|try2)\n  \
+                         --set-env KEY=VALUE    (TEWA-1108V only) update an identity key in loader uEnv; repeatable\n  \
                          --uninstall            restore stock boot path (TEWA PEB 5->2 or G3000T rollback)\n  \
                          --no-reboot            do not reboot after --install\n  \
                          --version              print version and build stamp"
@@ -856,6 +872,22 @@ mod linux_app {
             }
         }
 
+        if !set_env.is_empty() {
+            if check
+                || dry_run
+                || uninstall
+                || install_path.is_some()
+                || stage1_path.is_some()
+                || set_bootflag.is_some()
+                || listen_explicit
+                || no_reboot
+                || force_otp_unverified
+                || board.is_some()
+            {
+                return Err("--set-env cannot be combined with other operation flags".to_string());
+            }
+            return Ok(Command::SetEnv { patches: set_env });
+        }
         if let Some(action) = set_bootflag {
             return Ok(Command::SetBootflag { action });
         }
@@ -892,6 +924,15 @@ mod linux_app {
         let cmd = parse_args()?;
         println!("{}", build_identity());
         match cmd {
+            Command::SetEnv { patches } => {
+                let profile = BoardProfile::detect_live(None)?;
+                if profile != BoardProfile::Tewa1108v {
+                    return Err("--set-env is only supported on TEWA-1108V".to_string());
+                }
+                let report = install::set_env(&patches)?;
+                println!("{}", report.message);
+                Ok(())
+            }
             Command::SetBootflag { action } => {
                 let report = g3000t::live::set_bootflag(action)?;
                 println!("{}", report.message);

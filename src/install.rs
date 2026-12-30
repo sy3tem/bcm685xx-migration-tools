@@ -17,6 +17,15 @@ use crate::uenv::{self, LOADER_SIZE, PAGE_SIZE, PEB2_OFFSET, PEB5_OFFSET, PEB_SI
 
 pub const BACKUP_PATH: &str = "/tmp/tewa1108v-loader-backup.bin";
 pub const UNINSTALL_BACKUP_PATH: &str = "/tmp/tewa1108v-loader-pre-uninstall-backup.bin";
+pub const IDENTITY_BACKUP_PATH: &str = "/tmp/tewa1108v-loader-identity-backup.bin";
+pub const IDENTITY_ENV_KEYS: &[&str] = &[
+    "ethaddr",
+    "gponsn",
+    "tyNASN",
+    "tyNASNE",
+    "tymanufacturerOUI",
+    "tySerialNumHead",
+];
 
 #[derive(Debug, Clone, Serialize)]
 pub struct InstallReport {
@@ -354,6 +363,134 @@ pub fn install(upload: &[u8]) -> Result<InstallReport, String> {
         new_uenv_active_bytes: plan.new_active_bytes,
         backup_path: BACKUP_PATH.to_string(),
         backup_sha256,
+    })
+}
+
+fn validate_identity_value(key: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!("{key} must be non-empty printable ASCII"));
+    }
+    match key {
+        "ethaddr" => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 6
+                || parts
+                    .iter()
+                    .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(format!(
+                    "ethaddr must be six hex octets separated by ':' (got {value:?})"
+                ));
+            }
+        }
+        "tymanufacturerOUI" => {
+            if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "tymanufacturerOUI must be 6 hex digits (got {value:?})"
+                ));
+            }
+        }
+        "tySerialNumHead" => {
+            if value.len() != 5 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "tySerialNumHead must be 5 hex digits (got {value:?})"
+                ));
+            }
+        }
+        "gponsn" => {
+            if value.len() > 15 {
+                return Err(
+                    "gponsn must fit the 16-byte factory field (max 15 chars)".to_string(),
+                );
+            }
+        }
+        "tyNASN" | "tyNASNE" => {
+            if value.len() > 31 {
+                return Err(format!(
+                    "{key} must fit the 32-byte factory field (max 31 chars)"
+                ));
+            }
+        }
+        _ => return Err(format!("{key} is not an allowed identity key")),
+    }
+    Ok(())
+}
+
+/// Updates identity entries in both loader uEnv copies. Uses the same PEB 5 -> PEB 2
+/// erase/program/readback-verify path as the migration install, backs up the full
+/// 2 MiB loader first, and refuses anything except the fixed identity-key allowlist.
+pub fn set_env(patches: &[(String, String)]) -> Result<SimpleReport, String> {
+    require_root()?;
+    if patches.is_empty() {
+        return Err("No identity changes supplied".to_string());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, value) in patches {
+        if !IDENTITY_ENV_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "Refusing to edit non-identity uEnv key {key:?}; allowed: {}",
+                IDENTITY_ENV_KEYS.join(", ")
+            ));
+        }
+        if !seen.insert(key.as_str()) {
+            return Err(format!("Duplicate identity key {key}"));
+        }
+        validate_identity_value(key, value)?;
+    }
+
+    let all_mtd = mtd::discover_partitions().map_err(|e| format!("Reading /proc/mtd failed: {e}"))?;
+    let loader_part = mtd::find_loader_partition(&all_mtd)?;
+    if !loader_part.writeable() {
+        return Err(format!(
+            "{} is read-only (MTD_WRITEABLE is clear)",
+            loader_part.path.display()
+        ));
+    }
+    let dev = MtdDevice::open(loader_part)
+        .map_err(|e| format!("Opening loader read-write failed: {e}"))?;
+    verify_loader_geometry(&dev)?;
+    dev.check_eraseblock_good(PEB5_OFFSET as u64)?;
+    dev.check_eraseblock_good(PEB2_OFFSET as u64)?;
+
+    let mut current = vec![0u8; LOADER_SIZE];
+    dev.read_exact_at(0, &mut current)
+        .map_err(|e| format!("Reading loader failed: {e}"))?;
+    let patch_refs: Vec<(&[u8], &[u8])> = patches
+        .iter()
+        .map(|(key, value)| (key.as_bytes(), value.as_bytes()))
+        .collect();
+    let plan = uenv::plan_set_env(&current, &patch_refs)?;
+
+    let backup_sha256 = write_backup_file(IDENTITY_BACKUP_PATH, &current)?;
+
+    dev.write_eraseblock(PEB5_OFFSET as u64, &plan.peb5)
+        .map_err(|e| {
+            format!(
+                "Identity update failed writing PEB 5 (0x{PEB5_OFFSET:06x}): {e}. PEB 2 was NOT modified. Backup is at {IDENTITY_BACKUP_PATH}."
+            )
+        })?;
+    dev.write_eraseblock(PEB2_OFFSET as u64, &plan.peb2)
+        .map_err(|e| {
+            format!(
+                "Identity update failed writing PEB 2 (0x{PEB2_OFFSET:06x}): {e}. PEB 5 was updated; restore both PEBs from {IDENTITY_BACKUP_PATH}."
+            )
+        })?;
+
+    unsafe { libc::sync() };
+
+    let changes = patches
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok(SimpleReport {
+        ok: true,
+        message: format!(
+            "Updated loader uEnv identity in PEB 5 then PEB 2 (readback verified, CRC 0x{:08x} -> 0x{:08x}): {changes}. Pre-change backup saved at {IDENTITY_BACKUP_PATH} (sha256 {backup_sha256}).",
+            plan.old_copy0_crc, plan.new_crc
+        ),
+        old_uenv_crc: Some(format!("0x{:08x}", plan.old_copy0_crc)),
+        new_uenv_crc: Some(format!("0x{:08x}", plan.new_crc)),
     })
 }
 
